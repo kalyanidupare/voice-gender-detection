@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gender Detection from Voice</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  </head>
+  <body>
+    <main class="container">
+      <section class="card">
+        <h1>Gender Detection from Raw Voice Audio</h1>
+        <p class="subtitle">Upload a .wav file and get a prediction instantly.</p>
+
+        <form id="uploadForm" class="form">
+          <label class="label" for="fileInput">Audio file (.wav)</label>
+          <input
+            id="fileInput"
+            name="file"
+            type="file"
+            accept=".wav,audio/wav"
+            class="file-input"
+          />
+
+          <div class="mic-controls">
+            <button id="recordBtn" type="button" class="button button-secondary">
+              Start Mic Recording
+            </button>
+            <button id="stopBtn" type="button" class="button button-secondary" disabled>
+              Stop
+            </button>
+          </div>
+
+          <div class="duration-control">
+            <label class="label small" for="durationRange">
+              Recording duration: <span id="durationValue">6</span> seconds
+            </label>
+            <input
+              id="durationRange"
+              type="range"
+              min="2"
+              max="10"
+              step="1"
+              value="6"
+            />
+          </div>
+
+          <button id="submitBtn" type="submit" class="button">Predict Gender</button>
+
+          <div id="status" class="status" role="status"></div>
+        </form>
+
+        <div id="result" class="result" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <script>
+      const uploadForm = document.getElementById("uploadForm");
+      const fileInput = document.getElementById("fileInput");
+      const submitBtn = document.getElementById("submitBtn");
+      const recordBtn = document.getElementById("recordBtn");
+      const stopBtn = document.getElementById("stopBtn");
+      const statusEl = document.getElementById("status");
+      const resultEl = document.getElementById("result");
+
+      let mediaRecorder = null;
+      let mediaStream = null;
+      let recordChunks = [];
+      let autoStopTimer = null;
+      let recordDurationMs = 6000;
+
+      const durationRange = document.getElementById("durationRange");
+      const durationValue = document.getElementById("durationValue");
+
+      durationRange.addEventListener("input", () => {
+        recordDurationMs = parseInt(durationRange.value, 10) * 1000;
+        durationValue.textContent = durationRange.value;
+      });
+
+      function setLoading(isLoading) {
+        submitBtn.disabled = isLoading;
+        recordBtn.disabled = isLoading || (mediaRecorder && mediaRecorder.state === "recording");
+        stopBtn.disabled = !isLoading ? !(mediaRecorder && mediaRecorder.state === "recording") : true;
+        if (isLoading) statusEl.textContent = "Processing audio... please wait.";
+      }
+
+      function formatConfidence(confidence) {
+        const pct = Math.round(confidence * 1000) / 10; // one decimal place
+        return `${pct}%`;
+      }
+
+      function setIdleControls() {
+        stopBtn.disabled = true;
+        recordBtn.disabled = false;
+        submitBtn.disabled = false;
+      }
+
+      function getSupportedMimeType() {
+        const types = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/ogg;codecs=opus",
+          "audio/ogg"
+        ];
+        for (const t of types) {
+          if (window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
+        }
+        return ""; // browser default
+      }
+
+      function audioBufferToWavBlob(audioBuffer) {
+        const numChannels = audioBuffer.numberOfChannels;
+        const sampleRate = audioBuffer.sampleRate;
+        const length = audioBuffer.length;
+
+        // Mixdown to mono by averaging channels.
+        const channelData = [];
+        for (let ch = 0; ch < numChannels; ch++) {
+          channelData.push(audioBuffer.getChannelData(ch));
+        }
+
+        const samples = new Float32Array(length);
+        for (let i = 0; i < length; i++) {
+          let sum = 0;
+          for (let ch = 0; ch < numChannels; ch++) sum += channelData[ch][i];
+          samples[i] = sum / numChannels;
+        }
+
+        // PCM 16-bit little-endian
+        const bytesPerSample = 2;
+        const blockAlign = bytesPerSample * 1; // mono
+        const byteRate = sampleRate * blockAlign;
+
+        const buffer = new ArrayBuffer(44 + samples.length * bytesPerSample);
+        const view = new DataView(buffer);
+
+        function writeString(offset, str) {
+          for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+        }
+
+        // RIFF header
+        writeString(0, "RIFF");
+        view.setUint32(4, 36 + samples.length * bytesPerSample, true);
+        writeString(8, "WAVE");
+
+        // fmt subchunk
+        writeString(12, "fmt ");
+        view.setUint32(16, 16, true); // subchunk1 size
+        view.setUint16(20, 1, true); // audio format 1 = PCM
+        view.setUint16(22, 1, true); // channels = 1 (mono)
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, byteRate, true);
+        view.setUint16(32, blockAlign, true);
+        view.setUint16(34, 16, true); // bits per sample
+
+        // data subchunk
+        writeString(36, "data");
+        view.setUint32(40, samples.length * bytesPerSample, true);
+
+        // PCM samples
+        let offset = 44;
+        for (let i = 0; i < samples.length; i++) {
+          let s = Math.max(-1, Math.min(1, samples[i]));
+          const int16 = s < 0 ? s * 0x8000 : s * 0x7fff;
+          view.setInt16(offset, int16, true);
+          offset += 2;
+        }
+
+        return new Blob([view], { type: "audio/wav" });
+      }
+
+      async function convertRecordedBlobToWav(recordedBlob) {
+        const arrayBuffer = await recordedBlob.arrayBuffer();
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+        const wavBlob = audioBufferToWavBlob(decoded);
+        audioCtx.close();
+        return wavBlob;
+      }
+
+      async function sendWavToPredict(wavBlob) {
+        const wavFile = new File([wavBlob], "mic_recording.wav", { type: "audio/wav" });
+        const formData = new FormData();
+        formData.append("file", wavFile);
+
+        try {
+          setLoading(true);
+          const response = await fetch("/predict", { method: "POST", body: formData });
+          const data = await response.json();
+
+          if (!response.ok) throw new Error(data.error || "Prediction failed.");
+
+          const gender = data.gender;
+          const confidence = typeof data.confidence === "number" ? data.confidence : 0;
+          resultEl.textContent = `Prediction: ${gender} (Confidence: ${formatConfidence(confidence)})`;
+          statusEl.textContent = "Prediction complete.";
+        } catch (err) {
+          resultEl.textContent = "";
+          statusEl.textContent = err.message || "Something went wrong.";
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      recordBtn.addEventListener("click", async () => {
+        resultEl.textContent = "";
+        statusEl.textContent = "";
+
+        if (!navigator.mediaDevices || !window.MediaRecorder) {
+          statusEl.textContent = "Your browser does not support microphone recording.";
+          return;
+        }
+
+        try {
+          recordBtn.disabled = true;
+          stopBtn.disabled = false;
+          // Prevent accidental form submit while recording.
+          submitBtn.disabled = true;
+          recordChunks = [];
+          statusEl.textContent = "Recording... speak clearly.";
+
+          const mimeType = getSupportedMimeType();
+          mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+          const options = mimeType ? { mimeType } : {};
+          mediaRecorder = new MediaRecorder(mediaStream, options);
+
+          mediaRecorder.onstart = () => {
+            const seconds = (recordDurationMs / 1000).toFixed(0);
+            statusEl.textContent = `Recording... (${mimeType || "default codec"}). Auto-stops after ${seconds}s.`;
+          };
+
+          mediaRecorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) recordChunks.push(e.data);
+          };
+
+          mediaRecorder.onerror = (e) => {
+            statusEl.textContent = "Recording error: " + (e?.error?.message || "unknown error");
+            setIdleControls();
+            if (mediaStream) {
+              mediaStream.getTracks().forEach((t) => t.stop());
+              mediaStream = null;
+            }
+          };
+
+          mediaRecorder.onstop = async () => {
+            try {
+              if (mediaStream) {
+                mediaStream.getTracks().forEach((t) => t.stop());
+                mediaStream = null;
+              }
+
+              const totalBytes = (recordChunks || []).reduce((sum, b) => sum + (b?.size || 0), 0);
+              statusEl.textContent = `Recording stopped. Captured ${recordChunks?.length || 0} audio chunk(s) (${Math.round(totalBytes / 1024)} KB).`;
+              if (!recordChunks || recordChunks.length === 0) {
+                throw new Error("No audio captured. Please allow microphone permission and try again.");
+              }
+              statusEl.textContent = "Converting audio to WAV... please wait.";
+              const recordedBlob = new Blob(recordChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+              const wavBlob = await convertRecordedBlobToWav(recordedBlob);
+              await sendWavToPredict(wavBlob);
+            } catch (e) {
+              resultEl.textContent = "";
+              statusEl.textContent = e.message || "Could not process microphone audio.";
+              setLoading(false);
+            } finally {
+              setIdleControls();
+              if (autoStopTimer) {
+                clearTimeout(autoStopTimer);
+                autoStopTimer = null;
+              }
+            }
+          };
+
+          // Use a small timeslice so `ondataavailable` fires regularly.
+          mediaRecorder.start(250);
+
+          // Auto-stop after the selected duration.
+          autoStopTimer = setTimeout(() => {
+            if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+          }, recordDurationMs);
+
+        } catch (err) {
+          setIdleControls();
+          statusEl.textContent = err.message || "Microphone permission denied or not available.";
+        }
+      });
+
+      stopBtn.addEventListener("click", () => {
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          statusEl.textContent = "Stopping recording...";
+          try {
+            mediaRecorder.stop();
+          } catch {
+            // ignore
+          }
+        }
+        if (autoStopTimer) {
+          clearTimeout(autoStopTimer);
+          autoStopTimer = null;
+        }
+      });
+
+      uploadForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        resultEl.textContent = "";
+
+        const file = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+        if (!file) {
+          statusEl.textContent = "Please select a .wav file OR record with the microphone.";
+          return;
+        }
+
+        if (!file.name.toLowerCase().endsWith(".wav")) {
+          statusEl.textContent = "Invalid file type. Please upload a .wav file.";
+          return;
+        }
+
+        const formData = new FormData();
+        formData.append("file", file);
+
+        try {
+          setLoading(true);
+          const response = await fetch("/predict", { method: "POST", body: formData });
+          const data = await response.json();
+
+          if (!response.ok) {
+            throw new Error(data.error || "Prediction failed.");
+          }
+
+          const gender = data.gender;
+          const confidence = typeof data.confidence === "number" ? data.confidence : 0;
+          resultEl.textContent = `Prediction: ${gender} (Confidence: ${formatConfidence(confidence)})`;
+          statusEl.textContent = "Prediction complete.";
+        } catch (err) {
+          resultEl.textContent = "";
+          statusEl.textContent = err.message || "Something went wrong.";
+        } finally {
+          setLoading(false);
+        }
+      });
+
+      // Default UI state
+      setIdleControls();
+    </script>
+  </body>
+</html>
+
